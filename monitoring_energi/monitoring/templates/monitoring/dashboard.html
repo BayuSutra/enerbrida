@@ -1084,15 +1084,24 @@
         return Number(value).toFixed(2);
     }
 
+    let lastKnownData = null; // Menyimpan data terakhir yang sukses diterima
+
     async function loadData() {
         try {
             const response = await fetch(API_URL, { cache: "no-store" });
             if (!response.ok) throw new Error("API Error: " + response.status);
             const data = await response.json();
+            lastKnownData = data;
             updateDashboard(data);
         } catch (error) {
-            console.error("Gagal mengambil data:", error);
-            resetToOffline("Server tidak merespons");
+            console.warn("Koneksi fetch terhambat, mempertahankan tampilan data terakhir:", error);
+            // Jangan langsung reset layar jadi nol/offline jika pernah menerima data sebelumnya
+            if (lastKnownData) {
+                // Pertahankan tampilan angka & grafik, hanya beri indikator status di badge
+                setOffline("Memperbarui...");
+            } else {
+                resetToOffline("Menghubungkan ke server...");
+            }
         }
     }
 
@@ -1102,8 +1111,11 @@
             : "Beban";
         document.getElementById("loadTemperatureLabel").textContent = "Suhu " + loadName;
 
-        if (!data.is_online) { resetToOffline("ESP32 Offline (> 5 detik)"); return; }
-        setOnline();
+        if (data.is_online) {
+            setOnline();
+        } else {
+            setOffline("ESP32 Siaga / Menghubungkan");
+        }
 
         const loadTemperature = data.suhu_beban ?? data.BATTERY?.suhu_beban ?? data.PLTS?.suhu_beban;
         document.getElementById("loadTemperature").textContent =
@@ -1112,9 +1124,9 @@
                 : formatNumber(loadTemperature);
         const temperatureStatus = document.getElementById("loadTemperatureStatus");
         temperatureStatus.textContent =
-            loadTemperature === null || loadTemperature === undefined ? "Tidak ada data" : "ONLINE";
+            loadTemperature === null || loadTemperature === undefined ? "Tidak ada data" : (data.is_online ? "ONLINE" : "STANDBY");
         temperatureStatus.className =
-            loadTemperature === null || loadTemperature === undefined ? "badge badge-yellow" : "badge badge-blue";
+            loadTemperature === null || loadTemperature === undefined ? "badge badge-yellow" : (data.is_online ? "badge badge-blue" : "badge badge-yellow");
 
         let pltsVoltage = 0, pltsCurrent = 0, pltsPower = 0;
         let pltbVoltage = 0, pltbCurrent = 0, pltbPower = 0;
@@ -1336,6 +1348,9 @@
 
     function resetToOffline(reason = "ESP32 Offline") {
         setOffline(reason);
+        // Jangan hapus angka telemetri jika sudah ada data sebelumnya
+        if (lastKnownData) return;
+
         document.getElementById("totalPower").textContent = "0.0";
         document.getElementById("heroSource").textContent = "Offline";
         document.getElementById("heroSource").style.color = "var(--text-muted)";

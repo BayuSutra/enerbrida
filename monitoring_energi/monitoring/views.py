@@ -385,9 +385,19 @@ def export_csv(request):
     """
     Export data telemetri historis gabungan ke file format CSV lengkap dengan
     indikator pengisian baterai (Dicas oleh PLTS, Dicas oleh PLTB, atau Tidak Charge).
+    Mendukung filter tanggal (date parameter) dalam zona waktu lokal (Asia/Jakarta / WIB).
     """
     response = HttpResponse(content_type="text/csv; charset=utf-8")
-    filename = f"monitoring_energi_{timezone.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    now_local = timezone.localtime(timezone.now())
+    
+    # Ambil filter tanggal dari query param, contoh: ?date=2026-11-28
+    date_param = request.GET.get("date", "").strip()
+
+    if date_param:
+        filename = f"monitoring_energi_{date_param}_{now_local.strftime('%H%M%S')}.csv"
+    else:
+        filename = f"monitoring_energi_{now_local.strftime('%Y%m%d_%H%M%S')}.csv"
+
     response["Content-Disposition"] = f'attachment; filename="{filename}"'
 
     writer = csv.writer(response)
@@ -406,19 +416,47 @@ def export_csv(request):
         "Indikator Pengisian Baterai",
     ])
 
-    records = SensorData.objects.all().order_by("-timestamp")
+    qs = SensorData.objects.all()
+
+    # Filter berdasarkan rentang waktu lokal satu hari penuh (00:00:00 s/d 23:59:59.999999 WIB)
+    if date_param:
+        try:
+            import datetime
+            import zoneinfo
+            tz = zoneinfo.ZoneInfo("Asia/Jakarta")
+            parsed_date = datetime.date.fromisoformat(date_param)
+            start_local = datetime.datetime.combine(parsed_date, datetime.time.min, tzinfo=tz)
+            end_local = datetime.datetime.combine(parsed_date, datetime.time.max, tzinfo=tz)
+            qs = qs.filter(timestamp__range=(start_local, end_local))
+        except Exception as e:
+            print(f"[WARN] Format tanggal tidak valid ({date_param}): {e}")
+
+    records = qs.order_by("-timestamp")
     grouped = defaultdict(dict)
 
+    # Gabungkan record PLTS, PLTB, dan BATTERY berdasarkan timestamp dalam zona waktu lokal
+    # Dibulatkan ke detik yang sama (atau toleransi 2 detik) agar 1 baris CSV utuh
     for item in records:
-        time_key = item.timestamp.strftime("%Y-%m-%d %H:%M:%S")
-        grouped[time_key][item.system] = item
+        local_dt = timezone.localtime(item.timestamp)
+        # Gunakan pembulatan epoch 2 detik agar paket data PLTS, PLTB, BATTERY yang tiba selisih <2 detik bersatu
+        epoch_group = int(local_dt.timestamp() // 2) * 2
+        import datetime
+        grouped_time = datetime.datetime.fromtimestamp(epoch_group, tz=local_dt.tzinfo).strftime("%Y-%m-%d %H:%M:%S")
+
+        sys_name = item.system.upper()
+        if sys_name in ["BATTERY", "BATERAI", "AKI", "SOC"]:
+            sys_name = "BATTERY"
+        
+        # Simpan jika belum ada di slot waktu ini
+        if sys_name not in grouped[grouped_time]:
+            grouped[grouped_time][sys_name] = item
 
     min_v = get_current_threshold()
 
     for time_str, systems in grouped.items():
         plts = systems.get("PLTS")
         pltb = systems.get("PLTB")
-        batt = systems.get("BATTERY") or systems.get("BATERAI") or systems.get("AKI")
+        batt = systems.get("BATTERY")
 
         plts_v = plts.voltage if plts else 0.0
         plts_i = plts.current if plts else 0.0
@@ -474,7 +512,8 @@ def export_csv(request):
 
 def latest_data(request):
     now = timezone.now()
-    MAX_TIMEOUT_SECONDS = 15.0
+    # Toleransi timeout diperluas menjadi 60 detik (dari sebelumnya 15s) agar saat ESP32 jeda baca Modbus tidak fluktuasi
+    MAX_TIMEOUT_SECONDS = 60.0
     current_threshold = get_current_threshold()
 
     plts = SensorData.objects.filter(system="PLTS").order_by("-timestamp").first()
@@ -522,63 +561,59 @@ def latest_data(request):
         "load_name": get_load_name(),
     }
 
-    if is_online:
-        if plts and (now - plts.timestamp).total_seconds() <= MAX_TIMEOUT_SECONDS:
-            data["PLTS"] = {
-                "voltage": plts.voltage,
-                "current": plts.current,
-                "power": plts.power,
-                "suhu_beban": getattr(plts, "suhu_beban", None),
-                "timestamp": plts.timestamp.isoformat(),
-            }
+    # Jika ada data di DB, selalu kirimkan data terakhir yang tersedia agar frontend tetap menampilkan data
+    if plts:
+        data["PLTS"] = {
+            "voltage": plts.voltage,
+            "current": plts.current,
+            "power": plts.power,
+            "suhu_beban": getattr(plts, "suhu_beban", None),
+            "timestamp": timezone.localtime(plts.timestamp).isoformat(),
+        }
 
-        if pltb and (now - pltb.timestamp).total_seconds() <= MAX_TIMEOUT_SECONDS:
-            data["PLTB"] = {
-                "voltage": pltb.voltage,
-                "current": pltb.current,
-                "power": pltb.power,
-                "timestamp": pltb.timestamp.isoformat(),
-            }
+    if pltb:
+        data["PLTB"] = {
+            "voltage": pltb.voltage,
+            "current": pltb.current,
+            "power": pltb.power,
+            "timestamp": timezone.localtime(pltb.timestamp).isoformat(),
+        }
 
-        if (
-            battery
-            and (now - battery.timestamp).total_seconds() <= MAX_TIMEOUT_SECONDS
-        ):
-            battery_data = {
-                "voltage": battery.voltage,
-                "current": battery.current,
-                "power": battery.power,
-                "suhu_beban": suhu_val,  # Menggunakan suhu_val secara bersih tanpa duplikasi
-                "timestamp": battery.timestamp.isoformat(),
-            }
-            data["BATTERY"] = battery_data
-            data["battery"] = battery_data
+    if battery:
+        battery_data = {
+            "voltage": battery.voltage,
+            "current": battery.current,
+            "power": battery.power,
+            "suhu_beban": suhu_val,
+            "timestamp": timezone.localtime(battery.timestamp).isoformat(),
+        }
+        data["BATTERY"] = battery_data
+        data["battery"] = battery_data
 
-        # Logika Penentuan State Relay:
-        # Jika mode manual dipilih via /config:
-        if relay_mode == "RELAY1_PLTS":
-            data["relay"] = 0
-        elif relay_mode == "RELAY2_PLTB":
-            data["relay"] = 1
-        elif relay_mode == "STANDBY":
-            data["relay"] = -1
+    # Logika Penentuan State Relay:
+    if relay_mode == "RELAY1_PLTS":
+        data["relay"] = 0
+    elif relay_mode == "RELAY2_PLTB":
+        data["relay"] = 1
+    elif relay_mode == "STANDBY":
+        data["relay"] = -1
+    else:
+        # Mode AUTO (Berdasarkan Tegangan vs Threshold)
+        plts_v = data["PLTS"]["voltage"] if data["PLTS"] else 0.0
+        pltb_v = data["PLTB"]["voltage"] if data["PLTB"] else 0.0
+
+        plts_siap = plts_v >= current_threshold
+        pltb_siap = pltb_v >= current_threshold
+
+        if plts_siap and pltb_siap:
+            relay_status = 0 if plts_v >= pltb_v else 1
+        elif plts_siap:
+            relay_status = 0
+        elif pltb_siap:
+            relay_status = 1
         else:
-            # Mode AUTO (Berdasarkan Tegangan vs Threshold)
-            plts_v = data["PLTS"]["voltage"] if data["PLTS"] else 0.0
-            pltb_v = data["PLTB"]["voltage"] if data["PLTB"] else 0.0
+            relay_status = None
 
-            plts_siap = plts_v >= current_threshold
-            pltb_siap = pltb_v >= current_threshold
-
-            if plts_siap and pltb_siap:
-                relay_status = 0 if plts_v >= pltb_v else 1
-            elif plts_siap:
-                relay_status = 0
-            elif pltb_siap:
-                relay_status = 1
-            else:
-                relay_status = None
-
-            data["relay"] = relay_status
+        data["relay"] = relay_status
 
     return JsonResponse(data)
