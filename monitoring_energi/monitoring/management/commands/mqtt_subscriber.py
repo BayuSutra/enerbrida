@@ -1,5 +1,6 @@
 import json
 import math
+import uuid
 
 import paho.mqtt.client as mqtt
 
@@ -27,6 +28,15 @@ class Command(BaseCommand):
     help = "Menjalankan MQTT subscriber untuk menerima data ESP32"
 
     def handle(self, *args, **options):
+
+        # Pastikan output bisa mencetak karakter Unicode ([OK], [ERROR], dll.)
+        # pada Windows, terminal non-UTF8, atau saat test/redirect.
+        import sys
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
         self.stdout.write(
             self.style.SUCCESS(
@@ -66,14 +76,22 @@ class Command(BaseCommand):
 
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            client_id="Django-ESP32-001"
+            # Client ID unik per proses. Jika memakai ID tetap dan command ini
+            # dijalankan dua kali, broker akan saling memutus koneksi (reconnect loop).
+            client_id=f"Django-ESP32-001-{uuid.uuid4().hex[:8]}"
         )
 
         # Callback ketika connect
         client.on_connect = self.on_connect
 
+        # Callback ketika terputus
+        client.on_disconnect = self.on_disconnect
+
         # Callback ketika menerima message
         client.on_message = self.on_message
+
+        # Jeda reconnect otomatis 1-10 detik
+        client.reconnect_delay_set(min_delay=1, max_delay=10)
 
         # ====================================================
         # CONNECT TO BROKER
@@ -131,7 +149,7 @@ class Command(BaseCommand):
 
             self.stdout.write(
                 self.style.SUCCESS(
-                    "✓ Berhasil terhubung ke MQTT Broker"
+                    "[OK] Berhasil terhubung ke MQTT Broker"
                 )
             )
 
@@ -145,15 +163,19 @@ class Command(BaseCommand):
 
                 self.stdout.write(
                     self.style.SUCCESS(
-                        f"✓ Subscribe berhasil: {MQTT_TOPIC}"
+                        f"[OK] Subscribe berhasil: {MQTT_TOPIC}"
                     )
+                )
+
+                self.stdout.write(
+                    "Menunggu data sensor dari ESP32..."
                 )
 
             else:
 
                 self.stdout.write(
                     self.style.ERROR(
-                        f"✗ Gagal subscribe: {result}"
+                        f"[ERROR] Gagal subscribe: {result}"
                     )
                 )
 
@@ -161,7 +183,34 @@ class Command(BaseCommand):
 
             self.stdout.write(
                 self.style.ERROR(
-                    f"✗ Gagal koneksi MQTT: {reason_code}"
+                    f"[ERROR] Gagal koneksi MQTT: {reason_code}"
+                )
+            )
+
+
+    # ========================================================
+    # ON DISCONNECT
+    # ========================================================
+
+    def on_disconnect(
+        self,
+        client,
+        userdata,
+        disconnect_flags,
+        reason_code,
+        properties
+    ):
+
+        if reason_code == 0:
+            self.stdout.write(
+                self.style.WARNING(
+                    "[WARN] Terputus dari MQTT broker (normal). Mencoba reconnect..."
+                )
+            )
+        else:
+            self.stdout.write(
+                self.style.ERROR(
+                    f"[ERROR] Terputus dari MQTT broker: {reason_code}. Mencoba reconnect..."
                 )
             )
 
@@ -274,7 +323,7 @@ class Command(BaseCommand):
             ]:
 
                 print(
-                    "⚠ System tidak dikenal:",
+                    "[WARN] System tidak dikenal:",
                     system
                 )
 
@@ -348,7 +397,7 @@ class Command(BaseCommand):
             if suhu_beban is not None and (
                 not math.isfinite(suhu_beban) or not -55 <= suhu_beban <= 125
             ):
-                raise ValueError("Suhu DS18B20 harus berada pada rentang -55 sampai 125 °C")
+                raise ValueError("Suhu DS18B20 harus berada pada rentang -55 sampai 125 C")
 
 
             # =================================================
@@ -396,7 +445,7 @@ class Command(BaseCommand):
                 print(
                     "Suhu    :",
                     suhu_beban,
-                    "°C"
+                    "C"
                 )
 
             print("----------------------------------------")
@@ -439,7 +488,7 @@ class Command(BaseCommand):
 
             print("")
             print(
-                "✓ DATA BERHASIL DISIMPAN KE DATABASE"
+                "[OK] DATA BERHASIL DISIMPAN KE DATABASE"
             )
 
             print(
@@ -458,7 +507,7 @@ class Command(BaseCommand):
                 pass
 
             print(
-                "✗ ERROR: Payload bukan JSON valid"
+                "[ERROR] ERROR: Payload bukan JSON valid"
             )
 
             print(
@@ -478,7 +527,7 @@ class Command(BaseCommand):
                 pass
 
             print(
-                "✗ ERROR: Nilai sensor tidak valid:",
+                "[ERROR] ERROR: Nilai sensor tidak valid:",
                 e
             )
 
@@ -494,6 +543,6 @@ class Command(BaseCommand):
                 pass
 
             print(
-                "✗ ERROR MQTT:",
+                "[ERROR] ERROR MQTT:",
                 e
             )
