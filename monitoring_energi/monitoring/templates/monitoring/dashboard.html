@@ -169,12 +169,22 @@
             font-size: 11px; font-weight: 700;
             color: var(--text-main);
             border: 1px solid var(--card-border);
+            max-width: 190px;
+        }
+
+        #connectionStatus {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 140px;
         }
 
         .status-dot {
             width: 8px; height: 8px; border-radius: 50%;
             background: var(--accent-green); box-shadow: 0 0 8px var(--accent-green);
+            flex: 0 0 auto;
         }
+        .status-dot.warning { background: var(--accent-yellow); box-shadow: 0 0 8px var(--accent-yellow); }
         .status-dot.offline { background: var(--accent-red); box-shadow: 0 0 8px var(--accent-red); }
 
         .btn-download-icon {
@@ -643,8 +653,8 @@
         </div>
         <div class="header-right">
             <div class="status-pill">
-                <span id="statusDot" class="status-dot"></span>
-                <span id="connectionStatus">Online</span>
+                <span id="statusDot" class="status-dot warning"></span>
+                <span id="connectionStatus">Memuat data...</span>
             </div>
 
             <button class="theme-toggle" id="themeToggle" onclick="toggleTheme()" title="Ganti Tema">
@@ -692,7 +702,7 @@
         <div class="card">
             <div class="card-title">
                 <span>Aliran Energi Sistem</span>
-                <span class="badge badge-green"><i class="fa-solid fa-circle" style="font-size: 6px; margin-right: 4px;"></i> LIVE</span>
+                <span class="badge badge-green" id="liveBadge"><i class="fa-solid fa-circle" style="font-size: 6px; margin-right: 4px;"></i> LIVE</span>
             </div>
             
             <div class="flow-container">
@@ -1085,23 +1095,113 @@
     }
 
     let lastKnownData = null; // Menyimpan data terakhir yang sukses diterima
+    let lastKnownAt = 0;      // Waktu (ms) response terakhir diterima browser
+    let lastChartTimestamp = null;
+    let isLoading = false;
+    let consecutiveFailures = 0;
+
+    // Timeout request ke server: jika server tidak merespons dalam 5 detik,
+    // request dianggap gagal. Status "Server offline" baru muncul setelah
+    // 3 kegagalan berturut-turut supaya gangguan sesaat tidak membuat tampilan berkedip.
+    const FETCH_TIMEOUT_MS = 5000;
+    const SERVER_FAIL_THRESHOLD = 3;
+
+    function formatDuration(totalSeconds) {
+        const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
+        if (s < 60) return s + " dtk";
+        const m = Math.floor(s / 60);
+        if (m < 60) return m + " mnt";
+        const h = Math.floor(m / 60);
+        if (h < 24) return h + " jam";
+        return Math.floor(h / 24) + " hari";
+    }
+
+    function currentDataAgeSeconds() {
+        if (!lastKnownData) return Infinity;
+        const baseAge = Number(lastKnownData.data_age_seconds ?? lastKnownData.time_since_last_sec ?? 0);
+        const elapsedSinceFetch = lastKnownAt ? (Date.now() - lastKnownAt) / 1000 : 0;
+        return baseAge + elapsedSinceFetch;
+    }
+
+    async function fetchWithTimeout(url, timeoutMs) {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await fetch(url, { cache: "no-store", signal: controller.signal });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    function updateLastUpdateText() {
+        const el = document.getElementById("lastUpdate");
+        if (!el) return;
+        if (!lastKnownData) {
+            el.textContent = "--:--:--";
+            return;
+        }
+        const ts = lastKnownData.PLTS?.timestamp || lastKnownData.PLTB?.timestamp || lastKnownData.BATTERY?.timestamp;
+        if (!ts) {
+            el.textContent = "--:--:--";
+            return;
+        }
+        const timeText = new Date(ts).toLocaleTimeString("id-ID");
+        const baseAge = Number(lastKnownData.data_age_seconds ?? lastKnownData.time_since_last_sec ?? 0);
+        const elapsedSinceFetch = lastKnownAt ? (Date.now() - lastKnownAt) / 1000 : 0;
+        el.textContent = `${timeText} • ${formatDuration(baseAge + elapsedSinceFetch)} lalu`;
+    }
 
     async function loadData() {
+        // Hindari request menumpuk jika server lambat / timeout.
+        if (isLoading) return;
+        isLoading = true;
         try {
-            const response = await fetch(API_URL, { cache: "no-store" });
+            const response = await fetchWithTimeout(API_URL, FETCH_TIMEOUT_MS);
             if (!response.ok) throw new Error("API Error: " + response.status);
             const data = await response.json();
+            consecutiveFailures = 0;
             lastKnownData = data;
+            lastKnownAt = Date.now();
             updateDashboard(data);
         } catch (error) {
-            console.warn("Koneksi fetch terhambat, mempertahankan tampilan data terakhir:", error);
-            // Jangan langsung reset layar jadi nol/offline jika pernah menerima data sebelumnya
-            if (lastKnownData) {
-                // Pertahankan tampilan angka & grafik, hanya beri indikator status di badge
-                setOffline("Memperbarui...");
-            } else {
-                resetToOffline("Menghubungkan ke server...");
+            consecutiveFailures++;
+            console.warn("Gagal memuat data dari server:", error);
+
+            // Gangguan 1-2 kali saja diabaikan: status & tampilan tetap seperti sebelumnya.
+            if (consecutiveFailures < SERVER_FAIL_THRESHOLD) {
+                updateLastUpdateText();
+                return;
             }
+
+            if (lastKnownData) {
+                const age = currentDataAgeSeconds();
+                if (age >= 60) {
+                    // Sudah 1 menit tanpa data baru: matikan seluruh data & animasi.
+                    setConnectionState(
+                        "offline",
+                        "Offline",
+                        "Tidak ada data baru selama lebih dari 1 menit. Semua data dan animasi dimatikan."
+                    );
+                    resetToOffline(true);
+                } else {
+                    // Masih di bawah 1 menit: data terakhir tetap tampil agar tidak berkedip.
+                    setConnectionState(
+                        "offline",
+                        "Server offline",
+                        "Server tidak merespons. Data terakhir masih ditampilkan sampai batas 1 menit."
+                    );
+                }
+                updateLastUpdateText();
+            } else {
+                setConnectionState(
+                    "offline",
+                    "Server offline",
+                    "Server tidak merespons (timeout / gangguan jaringan)."
+                );
+                resetToOffline();
+            }
+        } finally {
+            isLoading = false;
         }
     }
 
@@ -1111,11 +1211,32 @@
             : "Beban";
         document.getElementById("loadTemperatureLabel").textContent = "Suhu " + loadName;
 
-        if (data.is_online) {
-            setOnline();
-        } else {
-            setOffline("ESP32 Siaga / Menghubungkan");
+        // Status koneksi:
+        // online  = ESP32 mengirim data baru (maksimal 1 menit sejak data terakhir)
+        // stale   = server hidup, tetapi sudah > 1 menit tidak ada data baru -> OFF
+        // no_data = server hidup, tetapi belum ada data sama sekali -> OFF
+        const connectionState = data.status
+            || (data.is_online ? "online" : (data.has_data ? "stale" : "no_data"));
+        const dataAge = Number(data.data_age_seconds ?? data.time_since_last_sec ?? 0);
+
+        if (connectionState !== "online") {
+            const reason = connectionState === "stale"
+                ? `Tidak ada data baru dari ESP32 selama ${formatDuration(dataAge)} (batas 1 menit). `
+                  + "Semua data dan animasi dimatikan."
+                : "Server aktif, tetapi belum ada data telemetri dari ESP32. Semua data dan animasi dimatikan.";
+            setConnectionState("offline", "ESP32 Offline", reason);
+            // Wajib force: hapus semua angka & animasi, bukan mempertahankan data lama.
+            resetToOffline(true);
+            updateLastUpdateText();
+            return;
         }
+
+        setConnectionState(
+            "online",
+            "Online",
+            `Terhubung. Data terakhir diterima ${formatDuration(dataAge)} lalu.`
+        );
+        updateLastUpdateText();
 
         const loadTemperature = data.suhu_beban ?? data.BATTERY?.suhu_beban ?? data.PLTS?.suhu_beban;
         document.getElementById("loadTemperature").textContent =
@@ -1338,20 +1459,21 @@
         else if (isPltbActive) { modeEl.textContent = "Pengisian PLTB"; modeEl.style.color = "var(--accent-blue)"; }
         else { modeEl.textContent = "Siaga"; modeEl.style.color = "var(--accent-blue)"; }
 
-        updateCharts(pltsVoltage, pltbVoltage, batteryVoltage, pltsCurrent, pltbCurrent, batteryCurrent, pltsPower, pltbPower, batteryPower);
-
-        let timestamp = data.PLTS?.timestamp || data.PLTB?.timestamp || data.BATTERY?.timestamp;
-        if (timestamp) {
-            document.getElementById("lastUpdate").textContent = new Date(timestamp).toLocaleTimeString("id-ID");
+        // Grafik hanya ditambah saat ada data BARU dari ESP32.
+        // Saat terputus, grafik tidak diisi ulang dengan nilai lama (tidak "putus nyambung").
+        const chartTimestamp = data.PLTS?.timestamp || data.PLTB?.timestamp || data.BATTERY?.timestamp;
+        if (connectionState === "online" && chartTimestamp && chartTimestamp !== lastChartTimestamp) {
+            updateCharts(pltsVoltage, pltbVoltage, batteryVoltage, pltsCurrent, pltbCurrent, batteryCurrent, pltsPower, pltbPower, batteryPower);
+            lastChartTimestamp = chartTimestamp;
         }
     }
 
-    function resetToOffline(reason = "ESP32 Offline") {
-        setOffline(reason);
-        // Jangan hapus angka telemetri jika sudah ada data sebelumnya
-        if (lastKnownData) return;
+    function resetToOffline(force = false) {
+        // Tanpa force: jangan hapus telemetri saat gangguan sesaat.
+        // Dengan force: waktu 1 menit habis -> semua data & animasi dimatikan.
+        if (lastKnownData && !force) return;
 
-        document.getElementById("totalPower").textContent = "0.0";
+        document.getElementById("totalPower").textContent = "0.00";
         document.getElementById("heroSource").textContent = "Offline";
         document.getElementById("heroSource").style.color = "var(--text-muted)";
         document.getElementById("heroStatus").textContent = "Offline";
@@ -1373,6 +1495,18 @@
         document.getElementById("batteryProgressRing").style.strokeDashoffset = 251.2;
         document.getElementById("flowBatteryChip").textContent = "--%";
         document.getElementById("flowBatteryRing").style.strokeDashoffset = BATTERY_RING_CIRC;
+        document.getElementById("flowBatteryRing").classList.remove("active-yellow", "active-blue");
+        document.getElementById("flowBatteryChip").classList.remove("chip-yellow", "chip-blue");
+
+        document.getElementById("flowPltsPower").textContent = "0.00 W";
+        document.getElementById("flowPltbPower").textContent = "0.00 W";
+        document.getElementById("flowBatteryVoltage").textContent = "-- V";
+
+        const batteryModeEl = document.getElementById("batteryChargeMode");
+        if (batteryModeEl) {
+            batteryModeEl.textContent = "Offline";
+            batteryModeEl.style.color = "var(--text-muted)";
+        }
 
         document.getElementById("solarNode").className = "flow-node node-solar standby";
         document.getElementById("windNode").className = "flow-node node-wind standby";
@@ -1381,7 +1515,7 @@
         document.getElementById("flowControllerState").style.background = "var(--gray-100)";
         document.getElementById("flowControllerState").style.color = "var(--text-muted)";
 
-        // Hide flow groups
+        // Matikan semua animasi aliran energi
         ["Solar", "Wind", "Battery", "Load"].forEach(g => {
             document.getElementById("flowGroup" + g).classList.remove("active");
         });
@@ -1391,15 +1525,40 @@
         document.getElementById("relayKnob").className = "relay-toggle-knob standby";
         document.getElementById("activeSourceBadge").textContent = "Offline";
         document.getElementById("activeSourceBadge").className = "badge badge-red";
+
+        const relay1StatusText = document.getElementById("relay1StatusText");
+        const relay2StatusText = document.getElementById("relay2StatusText");
+        if (relay1StatusText) { relay1StatusText.textContent = "OFF (LOW)"; relay1StatusText.style.color = "var(--text-muted)"; }
+        if (relay2StatusText) { relay2StatusText.textContent = "OFF (LOW)"; relay2StatusText.style.color = "var(--text-muted)"; }
     }
 
-    function setOnline() {
-        document.getElementById("statusDot").classList.remove("offline");
-        document.getElementById("connectionStatus").textContent = "Online";
-    }
-    function setOffline(msg = "Offline") {
-        document.getElementById("statusDot").classList.add("offline");
-        document.getElementById("connectionStatus").textContent = msg;
+    function setConnectionState(level, text, detail) {
+        const dot = document.getElementById("statusDot");
+        dot.classList.remove("warning", "offline");
+        if (level === "warning") dot.classList.add("warning");
+        else if (level === "offline") dot.classList.add("offline");
+
+        const el = document.getElementById("connectionStatus");
+        el.textContent = text;
+        const title = detail || text;
+        el.title = title;
+        el.parentElement.title = title;
+
+        // Sinkronkan badge pada panel "Aliran Energi Sistem"
+        const badge = document.getElementById("liveBadge");
+        if (badge) {
+            const icon = '<i class="fa-solid fa-circle" style="font-size: 6px; margin-right: 4px;"></i> ';
+            if (level === "online") {
+                badge.className = "badge badge-green";
+                badge.innerHTML = icon + "LIVE";
+            } else if (level === "warning") {
+                badge.className = "badge badge-yellow";
+                badge.innerHTML = icon + "STALE";
+            } else {
+                badge.className = "badge badge-red";
+                badge.innerHTML = icon + "OFFLINE";
+            }
+        }
     }
 
     function updateCharts(pltsV, pltbV, battV, pltsI, pltbI, battI, pltsP, pltbP, battP) {
@@ -1474,6 +1633,7 @@
 
     loadData();
     setInterval(loadData, 1000);
+    setInterval(updateLastUpdateText, 1000);
 </script>
 </body>
 </html>

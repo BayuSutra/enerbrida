@@ -54,6 +54,28 @@ def get_load_name():
     return setting.value.strip() or "Beban"
 
 
+def get_device_timeout_seconds():
+    """
+    Batas waktu (detik) sebelum ESP32 dianggap tidak mengirim data baru.
+    ESP32 mengirim data tiap ~2 detik. Nilai 60 detik dipakai agar jeda
+    singkat tidak membuat tampilan berkedip, tetapi setelah 1 menit tanpa
+    data baru dashboard akan dimatikan (offline).
+    Nilai dapat diubah lewat SystemSetting tanpa perlu deploy ulang.
+    """
+    setting, _ = SystemSetting.objects.get_or_create(
+        key="device_timeout_seconds",
+        defaults={
+            "value": "60",
+            "description": "Batas waktu (detik) sebelum perangkat dianggap terputus (stale)"
+        }
+    )
+    try:
+        value = float(setting.value)
+        return value if value > 0 else 60.0
+    except (TypeError, ValueError):
+        return 60.0
+
+
 def set_relay_mode(request):
     """
     Endpoint POST untuk mengontrol relay secara langsung dari Web /config:
@@ -512,8 +534,8 @@ def export_csv(request):
 
 def latest_data(request):
     now = timezone.now()
-    # Toleransi timeout diperluas menjadi 60 detik (dari sebelumnya 15s) agar saat ESP32 jeda baca Modbus tidak fluktuasi
-    MAX_TIMEOUT_SECONDS = 60.0
+    # Timeout dapat diatur via SystemSetting 'device_timeout_seconds' (default 30 detik).
+    MAX_TIMEOUT_SECONDS = get_device_timeout_seconds()
     current_threshold = get_current_threshold()
 
     plts = SensorData.objects.filter(system="PLTS").order_by("-timestamp").first()
@@ -531,11 +553,29 @@ def latest_data(request):
     latest_record = SensorData.objects.order_by("-timestamp").first()
     is_online = False
     time_since_last_sec = 999.0
+    last_seen_at = None
 
     if latest_record:
-        time_since_last_sec = (now - latest_record.timestamp).total_seconds()
+        last_seen_at = timezone.localtime(latest_record.timestamp)
+        time_since_last_sec = max(0.0, (now - latest_record.timestamp).total_seconds())
         if time_since_last_sec <= MAX_TIMEOUT_SECONDS:
             is_online = True
+
+    # Status yang jelas untuk frontend:
+    # - online  : data baru diterima (<= timeout)
+    # - stale   : server hidup & ada data, tetapi ESP32 sudah berhenti mengirim
+    # - no_data : server hidup, tetapi belum pernah menerima data sama sekali
+    if is_online:
+        connection_state = "online"
+    elif latest_record:
+        connection_state = "stale"
+    else:
+        connection_state = "no_data"
+
+    def seconds_since(dt):
+        if not dt:
+            return None
+        return round(max(0.0, (now - dt).total_seconds()), 2)
 
     # 1. Cari nilai suhu_beban dari record BATTERY terlebih dahulu, lalu PLTS
     suhu_val = None
@@ -548,8 +588,13 @@ def latest_data(request):
     relay_mode = get_current_relay_mode()
     data = {
         "is_online": is_online,
+        "status": connection_state,
+        "server_time": timezone.localtime(now).isoformat(),
+        "last_seen": last_seen_at.isoformat() if last_seen_at else None,
+        "has_data": latest_record is not None,
         "timeout_seconds": MAX_TIMEOUT_SECONDS,
-        "time_since_last_sec": round(time_since_last_sec, 2),
+        "time_since_last_sec": round(time_since_last_sec, 2) if latest_record else None,
+        "data_age_seconds": seconds_since(latest_record.timestamp) if latest_record else None,
         "PLTS": None,
         "PLTB": None,
         "BATTERY": None,
@@ -568,6 +613,8 @@ def latest_data(request):
             "current": plts.current,
             "power": plts.power,
             "suhu_beban": getattr(plts, "suhu_beban", None),
+            "age_seconds": seconds_since(plts.timestamp),
+            "stale": (now - plts.timestamp).total_seconds() > MAX_TIMEOUT_SECONDS,
             "timestamp": timezone.localtime(plts.timestamp).isoformat(),
         }
 
@@ -576,6 +623,8 @@ def latest_data(request):
             "voltage": pltb.voltage,
             "current": pltb.current,
             "power": pltb.power,
+            "age_seconds": seconds_since(pltb.timestamp),
+            "stale": (now - pltb.timestamp).total_seconds() > MAX_TIMEOUT_SECONDS,
             "timestamp": timezone.localtime(pltb.timestamp).isoformat(),
         }
 
@@ -585,6 +634,8 @@ def latest_data(request):
             "current": battery.current,
             "power": battery.power,
             "suhu_beban": suhu_val,
+            "age_seconds": seconds_since(battery.timestamp),
+            "stale": (now - battery.timestamp).total_seconds() > MAX_TIMEOUT_SECONDS,
             "timestamp": timezone.localtime(battery.timestamp).isoformat(),
         }
         data["BATTERY"] = battery_data
