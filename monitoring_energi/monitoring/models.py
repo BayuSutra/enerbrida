@@ -22,7 +22,13 @@ class SensorData(models.Model):
     
     suhu_beban = models.FloatField(null=True, blank=True)
 
-    timestamp = models.DateTimeField(auto_now_add=True)
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        indexes = [
+            # Mempercepat "data terakhir per system" (/api/latest/) dan filter rentang waktu export CSV
+            models.Index(fields=["system", "-timestamp"], name="sensor_sys_ts_idx"),
+        ]
 
     def __str__(self):
         return f"{self.device_id} - {self.system} - {self.timestamp}"

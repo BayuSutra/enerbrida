@@ -77,6 +77,15 @@ DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
         'NAME': BASE_DIR / 'db.sqlite3',
+        'OPTIONS': {
+            # Tunggu hingga 30 detik jika database sedang dipakai proses lain
+            # (MQTT subscriber menulis terus), bukan langsung "database is locked".
+            'timeout': 30,
+            # Transaksi tulis langsung ambil lock di awal -> menghindari deadlock
+            # saat transaksi baca "naik" menjadi tulis (Django 5.1+).
+            'transaction_mode': 'IMMEDIATE',
+        },
+        # Mode WAL + busy_timeout diaktifkan di monitoring/apps.py
     }
 }
 

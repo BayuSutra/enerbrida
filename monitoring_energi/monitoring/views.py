@@ -1,6 +1,9 @@
 import csv
-from collections import defaultdict
-from django.http import HttpResponse, JsonResponse
+import datetime
+import gzip
+import io
+import zoneinfo
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django.shortcuts import render
 from django.utils import timezone
 from django.views.decorators.csrf import ensure_csrf_cookie
@@ -403,168 +406,278 @@ def config_view(request):
     )
 
 
-def export_csv(request):
+CSV_HEADERS = [
+    "Waktu (Timestamp)",
+    "Tegangan PLTS (V)",
+    "Arus PLTS (A)",
+    "Daya PLTS (W)",
+    "Tegangan PLTB (V)",
+    "Arus PLTB (A)",
+    "Daya PLTB (W)",
+    "Tegangan Baterai (V)",
+    "Arus Baterai (A)",
+    "Daya Baterai (W)",
+    "SOC Baterai (%)",
+    "Status Relay",
+    "Indikator Pengisian Baterai",
+]
+
+BATTERY_ALIASES = {"BATTERY", "BATERAI", "AKI", "SOC"}
+WIB = zoneinfo.ZoneInfo("Asia/Jakarta")
+
+
+def _parse_hhmm(value, default):
+    """Parse 'HH:MM' -> datetime.time. Kosong -> default. Salah format -> ValueError."""
+    value = (value or "").strip()
+    if not value:
+        return default
+    parts = value.split(":")
+    return datetime.time(int(parts[0]), int(parts[1]))
+
+
+def _charge_status(plts_v, pltb_v, min_v):
+    plts_pass = plts_v >= min_v
+    pltb_pass = pltb_v >= min_v
+    if plts_pass and pltb_pass:
+        return ("Dicas oleh PLTS", "PLTS (0)") if plts_v >= pltb_v else ("Dicas oleh PLTB", "PLTB (1)")
+    if plts_pass:
+        return "Dicas oleh PLTS", "PLTS (0)"
+    if pltb_pass:
+        return "Dicas oleh PLTB", "PLTB (1)"
+    return "Tidak Charge", "Standby"
+
+
+def _iter_export_rows(qs, min_v):
     """
-    Export data telemetri historis gabungan ke file format CSV lengkap dengan
-    indikator pengisian baterai (Dicas oleh PLTS, Dicas oleh PLTB, atau Tidak Charge).
-    Mendukung filter tanggal (date parameter) dalam zona waktu lokal (Asia/Jakarta / WIB).
+    Generator baris CSV (list kolom), terbaru -> terlama.
+    Record PLTS/PLTB/BATTERY yang selisihnya < 2 detik digabung jadi 1 baris.
     """
-    response = HttpResponse(content_type="text/csv; charset=utf-8")
-    now_local = timezone.localtime(timezone.now())
-    
-    # Ambil filter tanggal dari query param, contoh: ?date=2026-11-28
-    date_param = request.GET.get("date", "").strip()
+    rows = (
+        qs.order_by("-timestamp")
+        .values_list("timestamp", "system", "voltage", "current", "power", "soc")
+        .iterator(chunk_size=2000)
+    )
 
-    if date_param:
-        filename = f"monitoring_energi_{date_param}_{now_local.strftime('%H%M%S')}.csv"
-    else:
-        filename = f"monitoring_energi_{now_local.strftime('%Y%m%d_%H%M%S')}.csv"
-
-    response["Content-Disposition"] = f'attachment; filename="{filename}"'
-
-    writer = csv.writer(response)
-    writer.writerow([
-        "Waktu (Timestamp)",
-        "Tegangan PLTS (V)",
-        "Arus PLTS (A)",
-        "Daya PLTS (W)",
-        "Tegangan PLTB (V)",
-        "Arus PLTB (A)",
-        "Daya PLTB (W)",
-        "Tegangan Baterai (V)",
-        "Arus Baterai (A)",
-        "Daya Baterai (W)",
-        "Status Relay",
-        "Indikator Pengisian Baterai",
-    ])
-
-    qs = SensorData.objects.all()
-
-    # Filter berdasarkan rentang waktu lokal satu hari penuh (00:00:00 s/d 23:59:59.999999 WIB)
-    if date_param:
-        try:
-            import datetime
-            import zoneinfo
-            tz = zoneinfo.ZoneInfo("Asia/Jakarta")
-            parsed_date = datetime.date.fromisoformat(date_param)
-            start_local = datetime.datetime.combine(parsed_date, datetime.time.min, tzinfo=tz)
-            end_local = datetime.datetime.combine(parsed_date, datetime.time.max, tzinfo=tz)
-            qs = qs.filter(timestamp__range=(start_local, end_local))
-        except Exception as e:
-            print(f"[WARN] Format tanggal tidak valid ({date_param}): {e}")
-
-    records = qs.order_by("-timestamp")
-    grouped = defaultdict(dict)
-
-    # Gabungkan record PLTS, PLTB, dan BATTERY berdasarkan timestamp dalam zona waktu lokal
-    # Dibulatkan ke detik yang sama (atau toleransi 2 detik) agar 1 baris CSV utuh
-    for item in records:
-        local_dt = timezone.localtime(item.timestamp)
-        # Gunakan pembulatan epoch 2 detik agar paket data PLTS, PLTB, BATTERY yang tiba selisih <2 detik bersatu
-        epoch_group = int(local_dt.timestamp() // 2) * 2
-        import datetime
-        grouped_time = datetime.datetime.fromtimestamp(epoch_group, tz=local_dt.tzinfo).strftime("%Y-%m-%d %H:%M:%S")
-
-        sys_name = item.system.upper()
-        if sys_name in ["BATTERY", "BATERAI", "AKI", "SOC"]:
-            sys_name = "BATTERY"
-        
-        # Simpan jika belum ada di slot waktu ini
-        if sys_name not in grouped[grouped_time]:
-            grouped[grouped_time][sys_name] = item
-
-    min_v = get_current_threshold()
-
-    for time_str, systems in grouped.items():
+    def build(bucket_epoch, systems):
         plts = systems.get("PLTS")
         pltb = systems.get("PLTB")
         batt = systems.get("BATTERY")
+        plts_v, plts_i, plts_p = (plts[0], plts[1], plts[2]) if plts else (0.0, 0.0, 0.0)
+        pltb_v, pltb_i, pltb_p = (pltb[0], pltb[1], pltb[2]) if pltb else (0.0, 0.0, 0.0)
+        batt_v, batt_i, batt_p = (batt[0], batt[1], batt[2]) if batt else (0.0, 0.0, 0.0)
+        batt_soc = batt[3] if batt else None
 
-        plts_v = plts.voltage if plts else 0.0
-        plts_i = plts.current if plts else 0.0
-        plts_p = plts.power if plts else 0.0
-
-        pltb_v = pltb.voltage if pltb else 0.0
-        pltb_i = pltb.current if pltb else 0.0
-        pltb_p = pltb.power if pltb else 0.0
-
-        batt_v = batt.voltage if batt else 0.0
-        batt_i = batt.current if batt else 0.0
-        batt_p = batt.power if batt else 0.0
-
-        # Logika: Melebihi threshold, yang tegangan lebih tinggi terpilih
-        plts_pass = (plts_v >= min_v)
-        pltb_pass = (pltb_v >= min_v)
-
-        if plts_pass and pltb_pass:
-            if plts_v >= pltb_v:
-                status_charge = "Dicas oleh PLTS"
-                status_relay = "PLTS (0)"
-            else:
-                status_charge = "Dicas oleh PLTB"
-                status_relay = "PLTB (1)"
-        elif plts_pass:
-            status_charge = "Dicas oleh PLTS"
-            status_relay = "PLTS (0)"
-        elif pltb_pass:
-            status_charge = "Dicas oleh PLTB"
-            status_relay = "PLTB (1)"
-        else:
-            status_charge = "Tidak Charge"
-            status_relay = "Standby"
-
-        writer.writerow([
+        status_charge, status_relay = _charge_status(plts_v, pltb_v, min_v)
+        time_str = datetime.datetime.fromtimestamp(bucket_epoch, tz=WIB).strftime("%Y-%m-%d %H:%M:%S")
+        return [
             time_str,
-            f"{plts_v:.2f}",
-            f"{plts_i:.2f}",
-            f"{plts_p:.2f}",
-            f"{pltb_v:.2f}",
-            f"{pltb_i:.2f}",
-            f"{pltb_p:.2f}",
-            f"{batt_v:.2f}",
-            f"{batt_i:.2f}",
-            f"{batt_p:.2f}",
+            f"{plts_v:.2f}", f"{plts_i:.2f}", f"{plts_p:.2f}",
+            f"{pltb_v:.2f}", f"{pltb_i:.2f}", f"{pltb_p:.2f}",
+            f"{batt_v:.2f}", f"{batt_i:.2f}", f"{batt_p:.2f}",
+            f"{batt_soc:.1f}" if batt_soc is not None else "",
             status_relay,
             status_charge,
-        ])
+        ]
 
-    log_event("DOWNLOAD", "SUCCESS", f"File CSV '{filename}' berhasil di-generate & diunduh ({len(records)} baris data diproses)")
+    current_bucket = None
+    systems = {}
+    for ts, system, voltage, current, power, soc in rows:
+        bucket = int(ts.timestamp() // 2) * 2
+        if bucket != current_bucket:
+            if current_bucket is not None:
+                yield build(current_bucket, systems)
+            current_bucket = bucket
+            systems = {}
+        name = (system or "").upper()
+        if name in BATTERY_ALIASES:
+            name = "BATTERY"
+        systems.setdefault(name, (voltage, current, power, soc))
+
+    if current_bucket is not None:
+        yield build(current_bucket, systems)
+
+
+class _Echo:
+    """Pseudo-buffer untuk csv.writer pada StreamingHttpResponse."""
+    def write(self, value):
+        return value
+
+
+def _export_csv_impl(request):
+    """
+    Export CSV. Query param (WIB):
+      ?date=YYYY-MM-DD &start=HH:MM &end=HH:MM &compress=1|0
+
+    compress=1 (default): dibuat penuh lalu dikirim gzip (Content-Encoding: gzip).
+    compress=0          : di-stream baris demi baris tanpa kompresi (fallback).
+    """
+    now_local = timezone.localtime(timezone.now())
+    date_param = request.GET.get("date", "").strip()
+    start_param = request.GET.get("start", "").strip()
+    end_param = request.GET.get("end", "").strip()
+    compress = request.GET.get("compress", "1").strip() != "0"
+
+    qs = SensorData.objects.all()
+    start_label = end_label = None
+
+    if date_param:
+        try:
+            parsed_date = datetime.date.fromisoformat(date_param)
+            start_t = _parse_hhmm(start_param, datetime.time.min)
+            end_t = _parse_hhmm(end_param, None)
+        except (ValueError, IndexError):
+            log_event("DOWNLOAD", "WARNING",
+                      f"Export CSV ditolak: format tidak valid (date={date_param}, start={start_param}, end={end_param})")
+            return JsonResponse(
+                {"status": "error", "message": "Format tanggal/jam tidak valid (gunakan YYYY-MM-DD dan HH:MM)"},
+                status=400,
+            )
+
+        start_local = datetime.datetime.combine(parsed_date, start_t, tzinfo=WIB)
+        if end_t is None:
+            end_local = datetime.datetime.combine(parsed_date, datetime.time.max, tzinfo=WIB)
+        else:
+            end_local = datetime.datetime.combine(
+                parsed_date, end_t.replace(second=59, microsecond=999999), tzinfo=WIB
+            )
+        if end_local <= start_local:
+            return JsonResponse(
+                {"status": "error", "message": "Jam selesai harus lebih besar dari jam mulai"},
+                status=400,
+            )
+
+        qs = qs.filter(timestamp__range=(start_local, end_local))
+        start_label = start_local.strftime("%H%M")
+        end_label = end_local.strftime("%H%M")
+        filename = f"monitoring_energi_{date_param}_{start_label}-{end_label}.csv"
+    else:
+        filename = f"monitoring_energi_{now_local.strftime('%Y%m%d_%H%M%S')}.csv"
+
+    min_v = get_current_threshold()
+    log_meta = {"date": date_param or None, "start": start_param or None,
+                "end": end_param or None, "compress": compress}
+
+    # ---------- MODE FALLBACK: stream tanpa kompresi ----------
+    if not compress:
+        writer = csv.writer(_Echo())
+
+        # Ambil baris pertama SEBELUM response dibuat: bila query gagal, error
+        # tertangkap wrapper dan dikirim sebagai JSON (bukan halaman 500 polos).
+        rows_iter = _iter_export_rows(qs, min_v)
+        first_row = next(rows_iter, None)
+
+        def stream():
+            yield writer.writerow(CSV_HEADERS)
+            if first_row is not None:
+                yield writer.writerow(first_row)
+            for row in rows_iter:
+                yield writer.writerow(row)
+
+        response = StreamingHttpResponse(stream(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = f'attachment; filename="{filename}"'
+        response["Cache-Control"] = "no-store"
+        log_event("DOWNLOAD", "SUCCESS", f"File CSV '{filename}' dikirim (stream, tanpa kompresi)", log_meta)
+        return response
+
+    # ---------- MODE DEFAULT: gzip ----------
+    buffer = io.BytesIO()
+    rows_written = 0
+    with gzip.GzipFile(fileobj=buffer, mode="wb", compresslevel=6) as gz:
+        text = io.TextIOWrapper(gz, encoding="utf-8", newline="")
+        writer = csv.writer(text)
+        writer.writerow(CSV_HEADERS)
+        for row in _iter_export_rows(qs, min_v):
+            writer.writerow(row)
+            rows_written += 1
+        text.flush()
+        text.detach()
+
+    data = buffer.getvalue()
+    response = HttpResponse(data, content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["Content-Encoding"] = "gzip"
+    response["Content-Length"] = str(len(data))
+    response["Cache-Control"] = "no-store"
+    response["X-Row-Count"] = str(rows_written)
+    response["Access-Control-Expose-Headers"] = "X-Row-Count, Content-Disposition"
+
+    log_event("DOWNLOAD", "SUCCESS",
+              f"File CSV '{filename}' di-generate: {rows_written} baris, {round(len(data) / 1024, 1)} KB (gzip)",
+              log_meta)
     return response
+
+
+def export_csv(request):
+    """Wrapper: error apa pun dikembalikan sebagai JSON (tampil di modal) + traceback di terminal."""
+    try:
+        return _export_csv_impl(request)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        log_event("DOWNLOAD", "ERROR", f"Export CSV gagal: {type(e).__name__}: {e}")
+        return JsonResponse(
+            {"status": "error", "message": f"{type(e).__name__}: {e}"},
+            status=500,
+        )
+
+
+def get_settings_bulk():
+    """
+    Ambil semua setting yang dibutuhkan /api/latest/ dengan 1 query
+    (sebelumnya 4x get_or_create tiap request). Nilai default dipakai bila belum ada.
+    """
+    stored = dict(
+        SystemSetting.objects.filter(
+            key__in=["voltage_threshold", "relay_control_mode", "load_name", "device_timeout_seconds"]
+        ).values_list("key", "value")
+    )
+
+    def to_float(key, fallback):
+        try:
+            return float(stored.get(key, fallback))
+        except (TypeError, ValueError):
+            return fallback
+
+    timeout = to_float("device_timeout_seconds", 60.0)
+    return {
+        "threshold": to_float("voltage_threshold", 24.0),
+        "timeout": timeout if timeout > 0 else 60.0,
+        "relay_mode": (stored.get("relay_control_mode") or "AUTO").strip() or "AUTO",
+        "load_name": (stored.get("load_name") or "Beban").strip() or "Beban",
+    }
 
 
 def latest_data(request):
     now = timezone.now()
-    # Timeout dapat diatur via SystemSetting 'device_timeout_seconds' (default 30 detik).
-    MAX_TIMEOUT_SECONDS = get_device_timeout_seconds()
-    current_threshold = get_current_threshold()
+    cfg = get_settings_bulk()
+    MAX_TIMEOUT_SECONDS = cfg["timeout"]
+    current_threshold = cfg["threshold"]
+    relay_mode = cfg["relay_mode"]
 
     plts = SensorData.objects.filter(system="PLTS").order_by("-timestamp").first()
-
     pltb = SensorData.objects.filter(system="PLTB").order_by("-timestamp").first()
-
     battery = (
-        SensorData.objects.filter(
-            system__in=["BATTERY", "BATERAI", "AKI", "SOC"]
-        )
+        SensorData.objects.filter(system__in=["BATTERY", "BATERAI", "AKI", "SOC"])
         .order_by("-timestamp")
         .first()
     )
 
-    latest_record = SensorData.objects.order_by("-timestamp").first()
+    # Record terbaru = yang paling baru di antara ketiganya (hemat 1 query dibanding order_by global)
+    candidates = [r for r in (plts, pltb, battery) if r is not None]
+    latest_record = max(candidates, key=lambda r: r.timestamp) if candidates else None
+
     is_online = False
-    time_since_last_sec = 999.0
+    time_since_last_sec = None
     last_seen_at = None
 
     if latest_record:
         last_seen_at = timezone.localtime(latest_record.timestamp)
         time_since_last_sec = max(0.0, (now - latest_record.timestamp).total_seconds())
-        if time_since_last_sec <= MAX_TIMEOUT_SECONDS:
-            is_online = True
+        is_online = time_since_last_sec <= MAX_TIMEOUT_SECONDS
 
-    # Status yang jelas untuk frontend:
-    # - online  : data baru diterima (<= timeout)
-    # - stale   : server hidup & ada data, tetapi ESP32 sudah berhenti mengirim
-    # - no_data : server hidup, tetapi belum pernah menerima data sama sekali
+    # online  : data baru diterima (<= timeout)
+    # stale   : ada data, tetapi ESP32 sudah berhenti mengirim -> frontend tampilkan DATA TERAKHIR
+    # no_data : belum pernah ada data
     if is_online:
         connection_state = "online"
     elif latest_record:
@@ -577,20 +690,20 @@ def latest_data(request):
             return None
         return round(max(0.0, (now - dt).total_seconds()), 2)
 
-    # 1. Cari nilai suhu_beban dari record BATTERY terlebih dahulu, lalu PLTS
     suhu_val = None
     if battery and getattr(battery, "suhu_beban", None) is not None:
         suhu_val = battery.suhu_beban
     elif plts and getattr(plts, "suhu_beban", None) is not None:
         suhu_val = plts.suhu_beban
 
-    # 2. Struktur utama response JSON
-    relay_mode = get_current_relay_mode()
+    last_seen_iso = last_seen_at.isoformat() if last_seen_at else None
+
     data = {
         "is_online": is_online,
         "status": connection_state,
         "server_time": timezone.localtime(now).isoformat(),
-        "last_seen": last_seen_at.isoformat() if last_seen_at else None,
+        "last_seen": last_seen_iso,
+        "last_connection": last_seen_iso,   # alias eksplisit: "last connected"
         "has_data": latest_record is not None,
         "timeout_seconds": MAX_TIMEOUT_SECONDS,
         "time_since_last_sec": round(time_since_last_sec, 2) if latest_record else None,
@@ -601,12 +714,12 @@ def latest_data(request):
         "battery": None,
         "relay": None,
         "relay_mode": relay_mode,
-        "suhu_beban": suhu_val,  # Ditambahkan di root JSON
+        "suhu_beban": suhu_val,
         "min_voltage_threshold": current_threshold,
-        "load_name": get_load_name(),
+        "load_name": cfg["load_name"],
     }
 
-    # Jika ada data di DB, selalu kirimkan data terakhir yang tersedia agar frontend tetap menampilkan data
+    # Data terakhir selalu dikirim (walau stale) agar frontend bisa menampilkan "last data"
     if plts:
         data["PLTS"] = {
             "voltage": plts.voltage,
@@ -629,10 +742,15 @@ def latest_data(request):
         }
 
     if battery:
+        soc_val = battery.soc
+        # soc tersimpan 0 bila ESP32 tidak mengirim SOC -> biarkan frontend menghitung dari tegangan
+        percentage = min(100.0, max(0.0, soc_val)) if (soc_val is not None and soc_val > 0) else None
         battery_data = {
             "voltage": battery.voltage,
             "current": battery.current,
             "power": battery.power,
+            "soc": soc_val,
+            "percentage": percentage,
             "suhu_beban": suhu_val,
             "age_seconds": seconds_since(battery.timestamp),
             "stale": (now - battery.timestamp).total_seconds() > MAX_TIMEOUT_SECONDS,
@@ -641,7 +759,7 @@ def latest_data(request):
         data["BATTERY"] = battery_data
         data["battery"] = battery_data
 
-    # Logika Penentuan State Relay:
+    # State relay
     if relay_mode == "RELAY1_PLTS":
         data["relay"] = 0
     elif relay_mode == "RELAY2_PLTB":
@@ -649,10 +767,8 @@ def latest_data(request):
     elif relay_mode == "STANDBY":
         data["relay"] = -1
     else:
-        # Mode AUTO (Berdasarkan Tegangan vs Threshold)
         plts_v = data["PLTS"]["voltage"] if data["PLTS"] else 0.0
         pltb_v = data["PLTB"]["voltage"] if data["PLTB"] else 0.0
-
         plts_siap = plts_v >= current_threshold
         pltb_siap = pltb_v >= current_threshold
 
@@ -664,7 +780,6 @@ def latest_data(request):
             relay_status = 1
         else:
             relay_status = None
-
         data["relay"] = relay_status
 
     return JsonResponse(data)

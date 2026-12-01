@@ -640,6 +640,35 @@
         .nav-tab.active { background: var(--text-main); color: var(--bg-body); }
         .nav-tab i { margin-right: 4px; }
 
+        /* ---- Banner "Data Terakhir" saat ESP32 / server offline ---- */
+        .last-data-banner {
+            margin: 0 20px 16px; padding: 12px 14px; border-radius: var(--radius-md);
+            background: var(--accent-yellow-light); border: 1px solid var(--accent-yellow);
+            display: flex; gap: 10px; align-items: flex-start; font-size: 12px; color: var(--text-main);
+        }
+        .last-data-banner > i { color: var(--accent-yellow); margin-top: 2px; font-size: 14px; }
+        .last-data-banner .ldb-title { font-weight: 800; }
+        .last-data-banner .ldb-sub { color: var(--text-muted); margin-top: 3px; line-height: 1.55; }
+        .last-data-banner .ldb-sub b { color: var(--text-main); }
+        /* Tampilan redup saat menampilkan data terakhir (bukan data live) */
+        .app-container.is-stale .summary-view { filter: saturate(0.55); opacity: 0.92; }
+
+        /* ---- Filter jam pada modal download ---- */
+        .range-row { display: flex; gap: 10px; margin-top: 14px; }
+        .range-row > div { flex: 1; min-width: 0; }
+        .range-row .date-input { margin-top: 6px; }
+        .range-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+        .range-chip {
+            padding: 6px 10px; border-radius: 99px; border: 1px solid var(--border-medium);
+            background: var(--gray-50); color: var(--text-muted); font-family: inherit;
+            font-size: 11px; font-weight: 700; cursor: pointer;
+        }
+        .range-chip:hover { border-color: var(--accent-green); color: var(--text-main); }
+        .download-status { margin-top: 12px; font-size: 12px; line-height: 1.5; font-weight: 600; min-height: 18px; }
+        .download-status.error { color: var(--accent-red); }
+        .download-status.ok { color: var(--accent-green); }
+        .download-status.info { color: var(--text-muted); }
+
         [hidden] { display: none !important; }
     </style>
 </head>
@@ -669,6 +698,17 @@
             </button>
         </div>
     </header>
+
+    <div id="lastDataBanner" class="last-data-banner" hidden>
+        <i class="fa-solid fa-clock-rotate-left"></i>
+        <div>
+            <div class="ldb-title">Menampilkan Data Terakhir</div>
+            <div class="ldb-sub">
+                Last connected: <b id="lastConnText">--</b> (<span id="lastConnAge">--</span> lalu)<br>
+                <span id="lastDataReason"></span>
+            </div>
+        </div>
+    </div>
 
     <div class="nav-tabs">
         <button class="nav-tab active" data-view="summary"><i class="fa-solid fa-chart-pie"></i> Ringkasan</button>
@@ -792,7 +832,7 @@
                         <div class="node-icon"><i class="fa-solid fa-car-battery"></i></div>
                     </div>
                     <div class="node-label">Baterai</div>
-                    <div class="node-value" id="flowBatteryVoltage">-- W</div>
+                    <div class="node-value" id="flowBatteryVoltage">-- V</div>
                     <div class="node-percentage-chip" id="flowBatteryChip">--%</div>
                 </div>
 
@@ -982,10 +1022,31 @@
         </div>
         <div class="modal-body">
             <p style="color: var(--text-muted); font-size: 13px; margin-bottom: 12px; line-height: 1.5;">
-                Pilih tanggal data yang ingin diunduh. Sistem akan memproses data per hari untuk menjaga performa server.
+                Pilih tanggal dan rentang jam data yang ingin diunduh. Data dikompresi otomatis saat dikirim agar unduhan lebih cepat dan tidak mudah gagal.
             </p>
             <label style="font-size: 12px; font-weight: 700; color: var(--text-main);">Pilih Tanggal:</label>
             <input type="date" id="downloadDate" class="date-input">
+
+            <div class="range-row">
+                <div>
+                    <label style="font-size: 12px; font-weight: 700; color: var(--text-main);">Dari Jam:</label>
+                    <input type="time" id="downloadStart" class="date-input" value="00:00">
+                </div>
+                <div>
+                    <label style="font-size: 12px; font-weight: 700; color: var(--text-main);">Sampai Jam:</label>
+                    <input type="time" id="downloadEnd" class="date-input" value="23:59">
+                </div>
+            </div>
+
+            <div class="range-chips">
+                <button type="button" class="range-chip" onclick="setDownloadRange('00:00','23:59')">Seharian</button>
+                <button type="button" class="range-chip" onclick="setDownloadRange('00:00','06:00')">00-06</button>
+                <button type="button" class="range-chip" onclick="setDownloadRange('06:00','12:00')">06-12</button>
+                <button type="button" class="range-chip" onclick="setDownloadRange('12:00','18:00')">12-18</button>
+                <button type="button" class="range-chip" onclick="setDownloadRange('18:00','23:59')">18-24</button>
+            </div>
+
+            <div id="downloadStatus" class="download-status info"></div>
         </div>
         <div class="modal-footer">
             <button class="btn-cancel" onclick="closeDownloadModal()">Batal</button>
@@ -1101,11 +1162,40 @@
     let isLoading = false;
     let consecutiveFailures = 0;
 
-    // Timeout request ke server: jika server tidak merespons dalam 5 detik,
-    // request dianggap gagal. Status "Server offline" baru muncul setelah
-    // 3 kegagalan berturut-turut supaya gangguan sesaat tidak membuat tampilan berkedip.
-    const FETCH_TIMEOUT_MS = 5000;
-    const SERVER_FAIL_THRESHOLD = 3;
+    // Fetch data tiap 5 detik (ESP32 mengirim ~2 detik sekali, 5 detik sudah cukup
+    // dan jauh lebih ringan untuk server). Request dianggap gagal bila > 8 detik.
+    // Status "Server offline" muncul setelah 2 kegagalan berturut-turut.
+    const POLL_INTERVAL_MS = 5000;
+    const FETCH_TIMEOUT_MS = 8000;
+    const SERVER_FAIL_THRESHOLD = 2;
+    const CACHE_KEY = "Enerbrida-last-data";
+    let lastKnownFromCache = false;
+
+    // Simpan data terakhir ke browser: jika server mati lalu halaman dibuka/refresh,
+    // dashboard tetap bisa menampilkan "last data" + "last connected".
+    function saveCachedData(data) {
+        if (!data || !data.has_data) return;
+        try { localStorage.setItem(CACHE_KEY, JSON.stringify({ savedAt: Date.now(), data })); } catch (e) {}
+    }
+    function restoreCachedData() {
+        try {
+            const raw = localStorage.getItem(CACHE_KEY);
+            if (!raw) return false;
+            const cached = JSON.parse(raw);
+            if (!cached || !cached.data || !cached.data.has_data) return false;
+            const data = cached.data;
+            const base = Number(data.data_age_seconds ?? data.time_since_last_sec ?? 0);
+            data.data_age_seconds = base + Math.max(0, (Date.now() - cached.savedAt) / 1000);
+            lastKnownData = data;
+            lastKnownAt = Date.now();
+            lastKnownFromCache = true;
+            return true;
+        } catch (e) { return false; }
+    }
+
+    function getLastSeenIso(d) {
+        return d.last_seen || d.last_connection || d.PLTS?.timestamp || d.PLTB?.timestamp || d.BATTERY?.timestamp || null;
+    }
 
     function formatDuration(totalSeconds) {
         const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
@@ -1136,20 +1226,72 @@
 
     function updateLastUpdateText() {
         const el = document.getElementById("lastUpdate");
-        if (!el) return;
-        if (!lastKnownData) {
-            el.textContent = "--:--:--";
-            return;
-        }
-        const ts = lastKnownData.PLTS?.timestamp || lastKnownData.PLTB?.timestamp || lastKnownData.BATTERY?.timestamp;
+        const connEl = document.getElementById("lastConnText");
+        const ageEl = document.getElementById("lastConnAge");
+        const ts = lastKnownData ? getLastSeenIso(lastKnownData) : null;
         if (!ts) {
-            el.textContent = "--:--:--";
+            if (el) el.textContent = "--:--:--";
             return;
         }
-        const timeText = new Date(ts).toLocaleTimeString("id-ID");
-        const baseAge = Number(lastKnownData.data_age_seconds ?? lastKnownData.time_since_last_sec ?? 0);
-        const elapsedSinceFetch = lastKnownAt ? (Date.now() - lastKnownAt) / 1000 : 0;
-        el.textContent = `${timeText} • ${formatDuration(baseAge + elapsedSinceFetch)} lalu`;
+        const age = currentDataAgeSeconds();
+        if (el) el.textContent = `${new Date(ts).toLocaleTimeString("id-ID")} • ${formatDuration(age)} lalu`;
+        if (ageEl) ageEl.textContent = formatDuration(age);
+        if (connEl) connEl.textContent = new Date(ts).toLocaleString("id-ID", {
+            day: "2-digit", month: "short", year: "numeric",
+            hour: "2-digit", minute: "2-digit", second: "2-digit"
+        });
+    }
+
+    // Tampilkan data terakhir yang diketahui (tanpa menghapus angka) saat server/ESP32 offline
+    function showLastData(opts = {}) {
+        if (!lastKnownData) return;
+        updateDashboard(Object.assign({}, lastKnownData, {
+            is_online: false,
+            status: "stale",
+            data_age_seconds: currentDataAgeSeconds(),
+            server_unreachable: !!opts.serverUnreachable
+        }));
+    }
+
+    function updateLastDataBanner(data, show) {
+        const el = document.getElementById("lastDataBanner");
+        if (!el) return;
+        el.hidden = !show;
+        if (!show) return;
+        const reason = document.getElementById("lastDataReason");
+        if (reason) reason.textContent = data.server_unreachable
+            ? "Server tidak merespons. Angka di bawah adalah data terakhir yang tersimpan."
+            : "ESP32 berhenti mengirim data. Angka di bawah adalah data terakhir yang diterima.";
+        updateLastUpdateText();
+    }
+
+    // Matikan animasi & tandai tampilan sebagai "bukan live"
+    function applyLastDataLook() {
+        ["Solar", "Wind", "Battery", "Load"].forEach(g => {
+            const n = document.getElementById("flowGroup" + g);
+            if (n) n.classList.remove("active");
+        });
+        ["solarNode", "windNode", "batteryNode"].forEach(id => {
+            const n = document.getElementById(id);
+            n.classList.remove("active", "active-yellow", "active-blue", "charging");
+            n.classList.add("standby");
+        });
+        const hs = document.getElementById("heroSource");
+        if (!/terakhir/i.test(hs.textContent)) hs.textContent += " (terakhir)";
+        const st = document.getElementById("heroStatus");
+        st.textContent = "Data Terakhir";
+        st.style.color = "var(--accent-yellow)";
+        const fc = document.getElementById("flowControllerState");
+        fc.textContent += " • Data Terakhir";
+        fc.style.background = "var(--gray-100)";
+        fc.style.color = "var(--text-muted)";
+        const bm = document.getElementById("batteryChargeMode");
+        if (bm) { bm.textContent = "Terakhir: " + bm.textContent; bm.style.color = "var(--text-muted)"; }
+        const badge = document.getElementById("liveBadge");
+        if (badge) {
+            badge.className = "badge badge-yellow";
+            badge.innerHTML = '<i class="fa-solid fa-circle" style="font-size: 6px; margin-right: 4px;"></i> DATA TERAKHIR';
+        }
     }
 
     async function loadData() {
@@ -1161,46 +1303,44 @@
             if (!response.ok) throw new Error("API Error: " + response.status);
             const data = await response.json();
             consecutiveFailures = 0;
+            lastKnownFromCache = false;
             lastKnownData = data;
             lastKnownAt = Date.now();
+            saveCachedData(data);
             updateDashboard(data);
         } catch (error) {
             consecutiveFailures++;
             console.warn("Gagal memuat data dari server:", error);
 
-            // Gangguan 1-2 kali saja diabaikan: status & tampilan tetap seperti sebelumnya.
-            if (consecutiveFailures < SERVER_FAIL_THRESHOLD) {
+            // Belum pernah dapat data di sesi ini -> coba pakai cache browser (last data)
+            if (!lastKnownData) restoreCachedData();
+
+            if (!lastKnownData) {
+                if (consecutiveFailures >= SERVER_FAIL_THRESHOLD) {
+                    setConnectionState("offline", "Server offline", "Server tidak merespons (timeout / gangguan jaringan).");
+                    resetToOffline();
+                }
+                return;
+            }
+
+            // Gangguan sesaat diabaikan (kecuali data berasal dari cache)
+            if (consecutiveFailures < SERVER_FAIL_THRESHOLD && !lastKnownFromCache) {
                 updateLastUpdateText();
                 return;
             }
 
-            if (lastKnownData) {
-                const age = currentDataAgeSeconds();
-                if (age >= 60) {
-                    // Sudah 1 menit tanpa data baru: matikan seluruh data & animasi.
-                    setConnectionState(
-                        "offline",
-                        "Offline",
-                        "Tidak ada data baru selama lebih dari 1 menit. Semua data dan animasi dimatikan."
-                    );
-                    resetToOffline(true);
-                } else {
-                    // Masih di bawah 1 menit: data terakhir tetap tampil agar tidak berkedip.
-                    setConnectionState(
-                        "offline",
-                        "Server offline",
-                        "Server tidak merespons. Data terakhir masih ditampilkan sampai batas 1 menit."
-                    );
-                }
-                updateLastUpdateText();
+            const timeoutSec = Number(lastKnownData.timeout_seconds) || 60;
+            if (lastKnownFromCache || currentDataAgeSeconds() >= timeoutSec) {
+                // Data sudah lama / dari cache: tampilkan LAST DATA + LAST CONNECTED
+                showLastData({ serverUnreachable: true });
             } else {
                 setConnectionState(
                     "offline",
                     "Server offline",
-                    "Server tidak merespons (timeout / gangguan jaringan)."
+                    "Server tidak merespons. Data terakhir masih ditampilkan."
                 );
-                resetToOffline();
             }
+            updateLastUpdateText();
         } finally {
             isLoading = false;
         }
@@ -1220,24 +1360,33 @@
             || (data.is_online ? "online" : (data.has_data ? "stale" : "no_data"));
         const dataAge = Number(data.data_age_seconds ?? data.time_since_last_sec ?? 0);
 
-        if (connectionState !== "online") {
-            const reason = connectionState === "stale"
-                ? `Tidak ada data baru dari ESP32 selama ${formatDuration(dataAge)} (batas 1 menit). `
-                  + "Semua data dan animasi dimatikan."
-                : "Server aktif, tetapi belum ada data telemetri dari ESP32. Semua data dan animasi dimatikan.";
-            setConnectionState("offline", "ESP32 Offline", reason);
-            // Wajib force: hapus semua angka & animasi, bukan mempertahankan data lama.
-            resetToOffline(true);
-            updateLastUpdateText();
-            return;
-        }
+        const isLive = connectionState === "online";
 
-        setConnectionState(
-            "online",
-            "Online",
-            `Terhubung. Data terakhir diterima ${formatDuration(dataAge)} lalu.`
-        );
-        updateLastUpdateText();
+        if (!isLive) {
+            const who = data.server_unreachable ? "Server Offline" : "ESP32 Offline";
+            const reason = data.has_data
+                ? `${who}. Menampilkan data terakhir (diterima ${formatDuration(dataAge)} lalu).`
+                : "Server aktif, tetapi belum ada data telemetri dari ESP32.";
+            setConnectionState("offline", who, reason);
+            updateLastDataBanner(data, !!data.has_data);
+
+            // Belum pernah ada data sama sekali -> tidak ada yang bisa ditampilkan
+            if (!data.has_data) {
+                setLastDataLook(false);
+                resetToOffline(true);
+                updateLastUpdateText();
+                return;
+            }
+        } else {
+            setConnectionState(
+                "online",
+                "Online",
+                `Terhubung. Data terakhir diterima ${formatDuration(dataAge)} lalu.`
+            );
+            updateLastDataBanner(data, false);
+            updateLastUpdateText();
+        }
+        setLastDataLook(!isLive);
 
         const loadTemperature = data.suhu_beban ?? data.BATTERY?.suhu_beban ?? data.PLTS?.suhu_beban;
         document.getElementById("loadTemperature").textContent =
@@ -1246,9 +1395,9 @@
                 : formatNumber(loadTemperature);
         const temperatureStatus = document.getElementById("loadTemperatureStatus");
         temperatureStatus.textContent =
-            loadTemperature === null || loadTemperature === undefined ? "Tidak ada data" : (data.is_online ? "ONLINE" : "STANDBY");
+            loadTemperature === null || loadTemperature === undefined ? "Tidak ada data" : (isLive ? "ONLINE" : "DATA TERAKHIR");
         temperatureStatus.className =
-            loadTemperature === null || loadTemperature === undefined ? "badge badge-yellow" : (data.is_online ? "badge badge-blue" : "badge badge-yellow");
+            loadTemperature === null || loadTemperature === undefined ? "badge badge-yellow" : (isLive ? "badge badge-blue" : "badge badge-yellow");
 
         let pltsVoltage = 0, pltsCurrent = 0, pltsPower = 0;
         let pltbVoltage = 0, pltbCurrent = 0, pltbPower = 0;
@@ -1476,6 +1625,13 @@
             updateCharts(pltsVoltage, pltbVoltage, batteryVoltage, pltsCurrent, pltbCurrent, batteryCurrent, pltsPower, pltbPower, batteryPower);
             lastChartTimestamp = chartTimestamp;
         }
+
+        if (!isLive) applyLastDataLook();
+    }
+
+    function setLastDataLook(on) {
+        const c = document.querySelector(".app-container");
+        if (c) c.classList.toggle("is-stale", on);
     }
 
     function resetToOffline(force = false) {
@@ -1594,31 +1750,110 @@
     }
 
     // CSV Modal
-    function openDownloadModal() {
-        const modal = document.getElementById('downloadModal');
-        document.getElementById('downloadDate').value = new Date().toISOString().split('T')[0];
-        modal.classList.add('active');
+    function localDateStr(d) {
+        // Pakai tanggal LOKAL (bukan toISOString yang UTC -> jam 00:00-07:00 WIB bisa jadi kemarin)
+        const p = n => String(n).padStart(2, "0");
+        return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
     }
-    function closeDownloadModal() { document.getElementById('downloadModal').classList.remove('active'); }
+    function setDownloadStatus(msg, type) {
+        const el = document.getElementById("downloadStatus");
+        el.textContent = msg || "";
+        el.className = "download-status " + (type || "info");
+    }
+    function setDownloadRange(start, end) {
+        document.getElementById("downloadStart").value = start;
+        document.getElementById("downloadEnd").value = end;
+    }
+    function openDownloadModal() {
+        document.getElementById("downloadDate").value = localDateStr(new Date());
+        setDownloadRange("00:00", "23:59");
+        setDownloadStatus("");
+        document.getElementById("downloadModal").classList.add("active");
+    }
+    function closeDownloadModal() { document.getElementById("downloadModal").classList.remove("active"); }
 
-    function triggerDownload() {
-        const selectedDate = document.getElementById('downloadDate').value;
-        const btnConfirm = document.getElementById('btnConfirmDownload');
-        if (!selectedDate) { alert("Silakan pilih tanggal terlebih dahulu!"); return; }
-        const originalText = btnConfirm.innerHTML;
-        btnConfirm.innerHTML = "⏳ Memproses...";
-        btnConfirm.disabled = true;
-        const link = document.createElement('a');
-        link.href = `/export/csv/?date=${selectedDate}`;
-        link.setAttribute('download', `data_energi_${selectedDate}.csv`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        setTimeout(() => {
-            btnConfirm.innerHTML = originalText;
-            btnConfirm.disabled = false;
-            closeDownloadModal();
-        }, 1500);
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+    async function triggerDownload() {
+        const date = document.getElementById("downloadDate").value;
+        const start = document.getElementById("downloadStart").value || "00:00";
+        const end = document.getElementById("downloadEnd").value || "23:59";
+        const btn = document.getElementById("btnConfirmDownload");
+
+        if (!date) { setDownloadStatus("Silakan pilih tanggal terlebih dahulu.", "error"); return; }
+        if (end <= start) { setDownloadStatus("Jam selesai harus lebih besar dari jam mulai.", "error"); return; }
+
+        const originalText = btn.innerHTML;
+        btn.innerHTML = "⏳ Memproses...";
+        btn.disabled = true;
+
+        const url = `/export/csv/?date=${encodeURIComponent(date)}&start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`;
+        const MAX_TRIES = 3;
+        let lastError = null;
+        const errorLog = [];
+
+        for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 120000); // 2 menit untuk data besar
+            try {
+                setDownloadStatus(
+                    attempt === 1 ? "Menyiapkan & mengompres data..."
+                        : attempt === MAX_TRIES ? `Mencoba mode tanpa kompresi (${attempt}/${MAX_TRIES})...`
+                        : `Mencoba lagi (${attempt}/${MAX_TRIES})...`,
+                    "info"
+                );
+                // Percobaan terakhir: mode stream tanpa kompresi (fallback)
+                const reqUrl = attempt === MAX_TRIES ? url + "&compress=0" : url;
+                const res = await fetch(reqUrl, { cache: "no-store", signal: controller.signal });
+
+                if (!res.ok) {
+                    let msg = "Server error " + res.status;
+                    try { const j = await res.json(); if (j.message) msg = j.message; } catch (_) {}
+                    const err = new Error(msg);
+                    err.fatal = res.status >= 400 && res.status < 500; // salah input: jangan di-retry
+                    throw err;
+                }
+
+                const rc = res.headers.get("X-Row-Count");
+                const rows = rc === null ? null : Number(rc);
+                if (rows === 0) {
+                    setDownloadStatus("Tidak ada data pada rentang waktu tersebut.", "error");
+                    btn.innerHTML = originalText; btn.disabled = false;
+                    return;
+                }
+
+                const blob = await res.blob();
+                const cd = res.headers.get("Content-Disposition") || "";
+                const m = cd.match(/filename="?([^";]+)"?/i);
+                const filename = m ? m[1] : `data_energi_${date}_${start.replace(":", "")}-${end.replace(":", "")}.csv`;
+
+                const objUrl = URL.createObjectURL(blob);
+                const link = document.createElement("a");
+                link.href = objUrl;
+                link.download = filename;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                setTimeout(() => URL.revokeObjectURL(objUrl), 15000);
+
+                setDownloadStatus(`Berhasil: ${rows === null ? "" : rows.toLocaleString("id-ID") + " baris, "}${filename}`, "ok");
+                btn.innerHTML = originalText; btn.disabled = false;
+                setTimeout(closeDownloadModal, 1500);
+                return;
+            } catch (err) {
+                lastError = err.name === "AbortError" ? new Error("Waktu habis (server terlalu lama merespons)") : err;
+                errorLog.push(lastError.message);
+                if (err.fatal) break;
+                if (attempt < MAX_TRIES) await sleep(1500 * attempt);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        const uniqueErrors = [...new Set(errorLog)];
+        setDownloadStatus(`Gagal mengunduh: ${uniqueErrors.length ? uniqueErrors.join(" | ") : "tidak diketahui"}`, "error");
+        btn.innerHTML = originalText;
+        btn.disabled = false;
     }
 
     function getCookie(name) {
@@ -1648,7 +1883,9 @@
     }));
 
     loadData();
-    setInterval(loadData, 1000);
+    // Polling tiap 5 detik; dijeda saat tab disembunyikan, langsung fetch saat tab dibuka lagi
+    setInterval(() => { if (!document.hidden) loadData(); }, POLL_INTERVAL_MS);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) loadData(); });
     setInterval(updateLastUpdateText, 1000);
 </script>
 </body>

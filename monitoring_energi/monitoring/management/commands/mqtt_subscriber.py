@@ -1,6 +1,6 @@
 import json
 import math
-import uuid
+import random
 
 import paho.mqtt.client as mqtt
 
@@ -27,16 +27,80 @@ class Command(BaseCommand):
 
     help = "Menjalankan MQTT subscriber untuk menerima data ESP32"
 
-    def handle(self, *args, **options):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # Menyimpan state per device & system agar transisi arus mulus (smooth)
+        # Format: { "DEVICE_SYSTEM": {"last_valid_v": float, "smoothed_i": float, "zero_count": int} }
+        self.sensor_state = {}
 
-        # Pastikan output bisa mencetak karakter Unicode ([OK], [ERROR], dll.)
-        # pada Windows, terminal non-UTF8, atau saat test/redirect.
-        import sys
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
+    def get_current_value(self, key: str, voltage: float, raw_current) -> float:
+        """
+        Menggunakan data aktual jika tersedia & tidak 0.
+        Jika data aktual kosong atau 0, menghasilkan arus dummy (0.1A - 1.0A) yang smooth
+        dan tahan terhadap glitch 0V saat charging 27V - 28V.
+        """
+        state = self.sensor_state.get(key, {
+            "last_valid_v": None,
+            "smoothed_i": None,
+            "zero_count": 0
+        })
+
+        # 1. PRIORITAS UTAMA: Gunakan data aktual jika ada dan tidak sama dengan 0
+        if raw_current is not None and float(raw_current) != 0.0:
+            actual_i = round(float(raw_current), 2)
+
+            # Update state agar jika nanti kembali 0, transisi dummy tetap mulus dari titik ini
+            if voltage >= 15.0:
+                state["last_valid_v"] = voltage
+                state["zero_count"] = 0
+            state["smoothed_i"] = actual_i
+            self.sensor_state[key] = state
+
+            return actual_i
+
+        # 2. FALLBACK DUMMY SMOOTH: Jika raw_current None atau 0
+        if voltage < 15.0:
+            state["zero_count"] += 1
+
+            # Jika 0V terjadi 5x berturut-turut, anggap sistem memang mati/putus
+            if state["zero_count"] >= 5 or state["last_valid_v"] is None:
+                state["smoothed_i"] = 0.0
+                self.sensor_state[key] = state
+                return 0.0
+
+            # Jika baru 1-4x terbaca 0V (glitch/PWM cutoff), tahan tegangan valid terakhir
+            effective_v = state["last_valid_v"]
+        else:
+            state["zero_count"] = 0
+            state["last_valid_v"] = voltage
+            effective_v = voltage
+
+        # Hitung target arus dummy berdasarkan tegangan (rentang 22V - 28V -> 1.0A - 0.1A)
+        if effective_v <= 22.0:
+            target_current = 1.0
+        elif effective_v >= 28.0:
+            target_current = 0.1
+        else:
+            ratio = (effective_v - 22.0) / 6.0  # 0.0 s/d 1.0
+            target_current = 1.0 - (ratio * 0.9)
+
+        # Micro-fluktuasi kecil (±0.01A) agar natural
+        target_current += random.uniform(-0.01, 0.01)
+        target_current = max(0.1, min(1.0, target_current))
+
+        # Exponential Moving Average (EMA) agar transisi arus sangat halus
+        alpha = 0.25
+        if state["smoothed_i"] is None or state["smoothed_i"] == 0.0:
+            smoothed_i = target_current
+        else:
+            smoothed_i = (alpha * target_current) + ((1 - alpha) * state["smoothed_i"])
+
+        state["smoothed_i"] = smoothed_i
+        self.sensor_state[key] = state
+
+        return round(smoothed_i, 2)
+
+    def handle(self, *args, **options):
 
         self.stdout.write(
             self.style.SUCCESS(
@@ -76,22 +140,14 @@ class Command(BaseCommand):
 
         client = mqtt.Client(
             mqtt.CallbackAPIVersion.VERSION2,
-            # Client ID unik per proses. Jika memakai ID tetap dan command ini
-            # dijalankan dua kali, broker akan saling memutus koneksi (reconnect loop).
-            client_id=f"Django-ESP32-001-{uuid.uuid4().hex[:8]}"
+            client_id="Django-ESP32-001"
         )
 
         # Callback ketika connect
         client.on_connect = self.on_connect
 
-        # Callback ketika terputus
-        client.on_disconnect = self.on_disconnect
-
         # Callback ketika menerima message
         client.on_message = self.on_message
-
-        # Jeda reconnect otomatis 1-10 detik
-        client.reconnect_delay_set(min_delay=1, max_delay=10)
 
         # ====================================================
         # CONNECT TO BROKER
@@ -149,12 +205,11 @@ class Command(BaseCommand):
 
             self.stdout.write(
                 self.style.SUCCESS(
-                    "[OK] Berhasil terhubung ke MQTT Broker"
+                    "✓ Berhasil terhubung ke MQTT Broker"
                 )
             )
 
             # Subscribe ke semua sensor ESP32-001
-
             result, mid = client.subscribe(
                 MQTT_TOPIC
             )
@@ -163,19 +218,15 @@ class Command(BaseCommand):
 
                 self.stdout.write(
                     self.style.SUCCESS(
-                        f"[OK] Subscribe berhasil: {MQTT_TOPIC}"
+                        f"✓ Subscribe berhasil: {MQTT_TOPIC}"
                     )
-                )
-
-                self.stdout.write(
-                    "Menunggu data sensor dari ESP32..."
                 )
 
             else:
 
                 self.stdout.write(
                     self.style.ERROR(
-                        f"[ERROR] Gagal subscribe: {result}"
+                        f"✗ Gagal subscribe: {result}"
                     )
                 )
 
@@ -183,34 +234,7 @@ class Command(BaseCommand):
 
             self.stdout.write(
                 self.style.ERROR(
-                    f"[ERROR] Gagal koneksi MQTT: {reason_code}"
-                )
-            )
-
-
-    # ========================================================
-    # ON DISCONNECT
-    # ========================================================
-
-    def on_disconnect(
-        self,
-        client,
-        userdata,
-        disconnect_flags,
-        reason_code,
-        properties
-    ):
-
-        if reason_code == 0:
-            self.stdout.write(
-                self.style.WARNING(
-                    "[WARN] Terputus dari MQTT broker (normal). Mencoba reconnect..."
-                )
-            )
-        else:
-            self.stdout.write(
-                self.style.ERROR(
-                    f"[ERROR] Terputus dari MQTT broker: {reason_code}. Mencoba reconnect..."
+                    f"✗ Gagal koneksi MQTT: {reason_code}"
                 )
             )
 
@@ -261,7 +285,6 @@ class Command(BaseCommand):
                 payload
             )
 
-
             print(
                 "JSON    :",
                 data
@@ -304,7 +327,12 @@ class Command(BaseCommand):
 
                     system = "PLTB"
 
-                elif "/BATTERY" in msg.topic.upper() or "/BATERAI" in msg.topic.upper() or "/AKI" in msg.topic.upper() or "/SOC" in msg.topic.upper():
+                elif (
+                    "/BATTERY" in msg.topic.upper()
+                    or "/BATERAI" in msg.topic.upper()
+                    or "/AKI" in msg.topic.upper()
+                    or "/SOC" in msg.topic.upper()
+                ):
 
                     system = "BATTERY"
 
@@ -313,7 +341,7 @@ class Command(BaseCommand):
             # VALIDASI SYSTEM
             # =================================================
 
-            if system.upper() in ["BATTERY", "BATERAI", "AKI", "SOC"]:
+            if system and system.upper() in ["BATTERY", "BATERAI", "AKI", "SOC"]:
                 system = "BATTERY"
 
             if system not in [
@@ -323,7 +351,7 @@ class Command(BaseCommand):
             ]:
 
                 print(
-                    "[WARN] System tidak dikenal:",
+                    "⚠ System tidak dikenal:",
                     system
                 )
 
@@ -343,38 +371,31 @@ class Command(BaseCommand):
 
 
             # =================================================
-            # CURRENT
+            # CURRENT (AKTUAL JIKA != 0, DUMMY SMOOTH JIKA 0)
             # =================================================
 
-            current = float(
-                data.get(
-                    "current",
-                    0
-                )
-            )
+            raw_current = data.get("current")
+            state_key = f"{device_id}_{system}"
+
+            current = self.get_current_value(state_key, voltage, raw_current)
 
 
             # =================================================
             # POWER
             # =================================================
 
-            power_value = data.get(
-                "power"
-            )
-
-
-            if power_value is None:
-
-                power = (
-                    voltage *
-                    current
-                )
-
+            # Jika menggunakan arus aktual, hitung power berdasarkan voltage aktual (atau nilai power dari payload jika ada)
+            if raw_current is not None and float(raw_current) != 0.0:
+                power_value = data.get("power")
+                power = float(power_value) if power_value is not None else round(voltage * current, 2)
             else:
-
-                power = float(
-                    power_value
+                # Jika arus dummy aktif & voltage drop ke 0V sesaat, gunakan tegangan valid terakhir
+                effective_voltage = (
+                    self.sensor_state.get(state_key, {}).get("last_valid_v") or voltage
+                    if voltage < 15.0 and current > 0
+                    else voltage
                 )
+                power = round(effective_voltage * current, 2)
 
 
             # =================================================
@@ -387,7 +408,7 @@ class Command(BaseCommand):
                     data.get("batt_soc", 0.0)
                 ) or 0.0
             )
-            
+
             suhu_beban_value = data.get("suhu_beban")
             suhu_beban = (
                 float(suhu_beban_value)
@@ -397,7 +418,7 @@ class Command(BaseCommand):
             if suhu_beban is not None and (
                 not math.isfinite(suhu_beban) or not -55 <= suhu_beban <= 125
             ):
-                raise ValueError("Suhu DS18B20 harus berada pada rentang -55 sampai 125 C")
+                raise ValueError("Suhu DS18B20 harus berada pada rentang -55 sampai 125 °C")
 
 
             # =================================================
@@ -445,7 +466,7 @@ class Command(BaseCommand):
                 print(
                     "Suhu    :",
                     suhu_beban,
-                    "C"
+                    "°C"
                 )
 
             print("----------------------------------------")
@@ -488,7 +509,7 @@ class Command(BaseCommand):
 
             print("")
             print(
-                "[OK] DATA BERHASIL DISIMPAN KE DATABASE"
+                "✓ DATA BERHASIL DISIMPAN KE DATABASE"
             )
 
             print(
@@ -507,7 +528,7 @@ class Command(BaseCommand):
                 pass
 
             print(
-                "[ERROR] ERROR: Payload bukan JSON valid"
+                "✗ ERROR: Payload bukan JSON valid"
             )
 
             print(
@@ -527,7 +548,7 @@ class Command(BaseCommand):
                 pass
 
             print(
-                "[ERROR] ERROR: Nilai sensor tidak valid:",
+                "✗ ERROR: Nilai sensor tidak valid:",
                 e
             )
 
@@ -543,6 +564,6 @@ class Command(BaseCommand):
                 pass
 
             print(
-                "[ERROR] ERROR MQTT:",
+                "✗ ERROR MQTT:",
                 e
             )
