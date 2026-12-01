@@ -392,6 +392,7 @@
         .flow-node.active .node-icon { border-color: var(--accent-green); color: var(--accent-green); box-shadow: 0 0 16px rgba(163, 201, 58, 0.35); }
         .flow-node.active-yellow .node-icon { border-color: var(--accent-yellow); color: var(--accent-yellow); box-shadow: 0 0 16px rgba(242, 201, 76, 0.4); }
         .flow-node.active-blue .node-icon { border-color: var(--accent-blue); color: var(--accent-blue); box-shadow: 0 0 16px rgba(91, 141, 239, 0.4); }
+        .flow-node.active-purple .node-icon { border-color: #9b51e0; color: #9b51e0; box-shadow: 0 0 16px rgba(155, 81, 224, 0.4); }
         .flow-node.standby .node-icon { border-color: var(--border-light); color: var(--gray-300); }
         .flow-node.standby { opacity: 0.55; filter: grayscale(0.5); }
 
@@ -1304,24 +1305,26 @@
         const solarNode = document.getElementById("solarNode");
         const windNode = document.getElementById("windNode");
         const batteryNode = document.getElementById("batteryNode");
+        const loadNode = document.getElementById("loadNode");
         const flowControllerState = document.getElementById("flowControllerState");
         const flowGroupSolar = document.getElementById("flowGroupSolar");
         const flowGroupWind = document.getElementById("flowGroupWind");
         const flowGroupBattery = document.getElementById("flowGroupBattery");
         const flowGroupLoad = document.getElementById("flowGroupLoad");
 
-        document.getElementById("flowPltsPower").textContent = formatNumber(pltsPower) + " W";
-        document.getElementById("flowPltbPower").textContent = formatNumber(pltbPower) + " W";
-        const flowLoadPowerVal = isPltsActive ? pltsPower : (isPltbActive ? pltbPower : 0);
+        document.getElementById("flowPltsPower").textContent = formatNumber(pltsVoltage) + " V";
+        document.getElementById("flowPltbPower").textContent = formatNumber(pltbVoltage) + " V";
+        const flowLoadVoltageVal = isPltsActive ? pltsVoltage : (isPltbActive ? pltbVoltage : 0);
         const flowLoadPowerEl = document.getElementById("flowLoadPower");
         if (flowLoadPowerEl) {
-            flowLoadPowerEl.textContent = formatNumber(flowLoadPowerVal) + " W";
+            flowLoadPowerEl.textContent = formatNumber(flowLoadVoltageVal) + " V";
         }
 
         // Reset classes
         solarNode.className = "flow-node node-solar";
         windNode.className = "flow-node node-wind";
         batteryNode.className = "flow-node node-battery";
+        if (loadNode) loadNode.className = "flow-node node-load";
         flowGroupSolar.classList.remove("active");
         flowGroupWind.classList.remove("active");
         flowGroupBattery.classList.remove("active");
@@ -1340,6 +1343,7 @@
             flowGroupSolar.classList.add("active");
             flowGroupBattery.classList.add("active");
             flowGroupLoad.classList.add("active");
+            if (loadNode) loadNode.classList.add("active-purple");
 
             document.getElementById("heroSource").textContent = "☀️ PLTS";
             document.getElementById("heroSource").style.color = "var(--accent-yellow)";
@@ -1358,6 +1362,7 @@
             flowGroupWind.classList.add("active");
             flowGroupBattery.classList.add("active");
             flowGroupLoad.classList.add("active");
+            if (loadNode) loadNode.classList.add("active-purple");
 
             document.getElementById("heroSource").textContent = "💨 PLTB";
             document.getElementById("heroSource").style.color = "var(--accent-blue)";
@@ -1421,7 +1426,7 @@
         document.getElementById("batteryVoltage").textContent = batteryVoltage > 0 ? formatNumber(batteryVoltage) : "--";
         document.getElementById("batteryCurrent").textContent = batteryCurrent > 0 ? formatNumber(batteryCurrent) : "--";
         document.getElementById("batteryPower").textContent = batteryPower > 0 ? formatNumber(batteryPower) : "--";
-        document.getElementById("flowBatteryVoltage").textContent = formatNumber(batteryPower) + " W";
+        document.getElementById("flowBatteryVoltage").textContent = batteryVoltage > 0 ? formatNumber(batteryVoltage) + " V" : "-- V";
 
         // Update main battery progress ring
         const percentageText = document.getElementById("batteryPercentageText");
@@ -1503,13 +1508,13 @@
         document.getElementById("flowBatteryRing").classList.remove("active-yellow", "active-blue");
         document.getElementById("flowBatteryChip").classList.remove("chip-yellow", "chip-blue");
 
-        document.getElementById("flowPltsPower").textContent = "0.00 W";
-        document.getElementById("flowPltbPower").textContent = "0.00 W";
+        document.getElementById("flowPltsPower").textContent = "0.00 V";
+        document.getElementById("flowPltbPower").textContent = "0.00 V";
         const flowLoadPowerEl = document.getElementById("flowLoadPower");
         if (flowLoadPowerEl) {
-            flowLoadPowerEl.textContent = "0.00 W";
+            flowLoadPowerEl.textContent = "0.00 V";
         }
-        document.getElementById("flowBatteryVoltage").textContent = "0.00 W";
+        document.getElementById("flowBatteryVoltage").textContent = "-- V";
 
         const batteryModeEl = document.getElementById("batteryChargeMode");
         if (batteryModeEl) {
@@ -1520,6 +1525,8 @@
         document.getElementById("solarNode").className = "flow-node node-solar standby";
         document.getElementById("windNode").className = "flow-node node-wind standby";
         document.getElementById("batteryNode").className = "flow-node node-battery standby";
+        const loadNodeEl = document.getElementById("loadNode");
+        if (loadNodeEl) loadNodeEl.className = "flow-node node-load standby";
         document.getElementById("flowControllerState").textContent = "Offline";
         document.getElementById("flowControllerState").style.background = "var(--gray-100)";
         document.getElementById("flowControllerState").style.color = "var(--text-muted)";
