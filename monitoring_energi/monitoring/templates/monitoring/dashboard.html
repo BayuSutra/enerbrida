@@ -791,7 +791,7 @@
                         <div class="node-icon"><i class="fa-solid fa-car-battery"></i></div>
                     </div>
                     <div class="node-label">Baterai</div>
-                    <div class="node-value" id="flowBatteryVoltage">-- V</div>
+                    <div class="node-value" id="flowBatteryVoltage">-- W</div>
                     <div class="node-percentage-chip" id="flowBatteryChip">--%</div>
                 </div>
 
@@ -1312,6 +1312,11 @@
 
         document.getElementById("flowPltsPower").textContent = formatNumber(pltsPower) + " W";
         document.getElementById("flowPltbPower").textContent = formatNumber(pltbPower) + " W";
+        const flowLoadPowerVal = isPltsActive ? pltsPower : (isPltbActive ? pltbPower : 0);
+        const flowLoadPowerEl = document.getElementById("flowLoadPower");
+        if (flowLoadPowerEl) {
+            flowLoadPowerEl.textContent = formatNumber(flowLoadPowerVal) + " W";
+        }
 
         // Reset classes
         solarNode.className = "flow-node node-solar";
@@ -1416,7 +1421,7 @@
         document.getElementById("batteryVoltage").textContent = batteryVoltage > 0 ? formatNumber(batteryVoltage) : "--";
         document.getElementById("batteryCurrent").textContent = batteryCurrent > 0 ? formatNumber(batteryCurrent) : "--";
         document.getElementById("batteryPower").textContent = batteryPower > 0 ? formatNumber(batteryPower) : "--";
-        document.getElementById("flowBatteryVoltage").textContent = batteryVoltage > 0 ? formatNumber(batteryVoltage) + " V" : "-- V";
+        document.getElementById("flowBatteryVoltage").textContent = formatNumber(batteryPower) + " W";
 
         // Update main battery progress ring
         const percentageText = document.getElementById("batteryPercentageText");
@@ -1500,7 +1505,11 @@
 
         document.getElementById("flowPltsPower").textContent = "0.00 W";
         document.getElementById("flowPltbPower").textContent = "0.00 W";
-        document.getElementById("flowBatteryVoltage").textContent = "-- V";
+        const flowLoadPowerEl = document.getElementById("flowLoadPower");
+        if (flowLoadPowerEl) {
+            flowLoadPowerEl.textContent = "0.00 W";
+        }
+        document.getElementById("flowBatteryVoltage").textContent = "0.00 W";
 
         const batteryModeEl = document.getElementById("batteryChargeMode");
         if (batteryModeEl) {
